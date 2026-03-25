@@ -1,0 +1,18 @@
+# readit.yaml — Deployment configuration
+
+runtime: go-1.24
+
+entrypoint: ./cmd/server/main.go
+
+build:
+  command: go build -o server ./cmd/server/main.go
+
+pre_deploy:
+  - go vet ./...
+  - go test ./...
+
+run:
+  command: ./server
+  env:
+    PORT: "8080"
+    UPLOAD_DIR: ./uploads
