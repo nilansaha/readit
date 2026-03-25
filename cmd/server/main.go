@@ -20,9 +20,9 @@ const (
 )
 
 // Wire protocol:
-//   HEADER:  "RDLN" (4) | filename_len (2) | filename (N) | total_size (8) | num_chunks (4)
-//   CHUNK:   chunk_index (4) | compressed_len (4) | compressed_data (N)
-//   DONE:    sentinel 0xFFFFFFFF (4)
+//   HEADER:  "RDLN" (4) | filename_len (2) | filename (N) | total_size (8)
+//   BODY:    zstd-compressed stream (until EOF)
+//   ACK:     status (1) | written_bytes (8)
 
 func main() {
 	if err := os.MkdirAll(uploadDir, 0o755); err != nil {
@@ -49,9 +49,8 @@ func main() {
 func handleConn(conn net.Conn) {
 	defer conn.Close()
 
-	// Tune TCP for throughput.
 	if tc, ok := conn.(*net.TCPConn); ok {
-		tc.SetNoDelay(false) // enable Nagle (batch small writes)
+		tc.SetNoDelay(false)
 		tc.SetReadBuffer(4 << 20)
 		tc.SetWriteBuffer(4 << 20)
 	}
@@ -59,97 +58,62 @@ func handleConn(conn net.Conn) {
 	br := bufio.NewReaderSize(conn, bufSize)
 	bw := bufio.NewWriterSize(conn, bufSize)
 
-	for {
-		if err := handleOneUpload(br, bw); err != nil {
-			if err != io.EOF {
-				log.Printf("conn error: %v", err)
-			}
-			return
-		}
-	}
-}
-
-func handleOneUpload(br *bufio.Reader, bw *bufio.Writer) error {
 	// Read magic.
 	var magic [4]byte
 	if _, err := io.ReadFull(br, magic[:]); err != nil {
-		return err
+		if err != io.EOF {
+			log.Printf("read magic: %v", err)
+		}
+		return
 	}
 	if string(magic[:]) != "RDLN" {
-		return fmt.Errorf("bad magic: %q", magic)
+		log.Printf("bad magic: %q", magic)
+		return
 	}
 
 	// Filename.
 	var fnLen uint16
 	if err := binary.Read(br, binary.BigEndian, &fnLen); err != nil {
-		return err
+		log.Printf("read filename len: %v", err)
+		return
 	}
 	fnBuf := make([]byte, fnLen)
 	if _, err := io.ReadFull(br, fnBuf); err != nil {
-		return err
+		log.Printf("read filename: %v", err)
+		return
 	}
 	filename := filepath.Base(string(fnBuf))
 
-	// Total size + num chunks.
+	// Total size.
 	var totalSize uint64
-	var numChunks uint32
-	binary.Read(br, binary.BigEndian, &totalSize)
-	binary.Read(br, binary.BigEndian, &numChunks)
+	if err := binary.Read(br, binary.BigEndian, &totalSize); err != nil {
+		log.Printf("read total size: %v", err)
+		return
+	}
 
-	log.Printf("receiving %s (%d bytes, %d chunks)", filename, totalSize, numChunks)
+	log.Printf("receiving %s (%d bytes)", filename, totalSize)
 	start := time.Now()
 
-	// Create a shared zstd decoder (reusable, goroutine-safe).
-	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(0))
+	// Decompress zstd stream directly to file.
+	dec, err := zstd.NewReader(br)
 	if err != nil {
-		return fmt.Errorf("zstd decoder: %w", err)
+		log.Printf("zstd decoder: %v", err)
+		return
 	}
 	defer dec.Close()
 
-	// Preallocate chunk storage for reassembly.
-	chunks := make([][]byte, numChunks)
-
-	for {
-		var chunkIdx uint32
-		if err := binary.Read(br, binary.BigEndian, &chunkIdx); err != nil {
-			return err
-		}
-		if chunkIdx == 0xFFFFFFFF {
-			break // sentinel
-		}
-
-		var compLen uint32
-		if err := binary.Read(br, binary.BigEndian, &compLen); err != nil {
-			return err
-		}
-
-		compressed := make([]byte, compLen)
-		if _, err := io.ReadFull(br, compressed); err != nil {
-			return fmt.Errorf("read chunk %d: %w", chunkIdx, err)
-		}
-
-		decompressed, err := dec.DecodeAll(compressed, nil)
-		if err != nil {
-			return fmt.Errorf("decompress chunk %d: %w", chunkIdx, err)
-		}
-
-		if int(chunkIdx) < len(chunks) {
-			chunks[chunkIdx] = decompressed
-		}
-	}
-
-	// Write reassembled file.
 	dst, err := os.Create(filepath.Join(uploadDir, filename))
 	if err != nil {
-		return err
+		log.Printf("create file: %v", err)
+		return
 	}
 	defer dst.Close()
 
 	dw := bufio.NewWriterSize(dst, bufSize)
-	var written int64
-	for _, chunk := range chunks {
-		n, _ := dw.Write(chunk)
-		written += int64(n)
+	written, err := io.Copy(dw, dec)
+	if err != nil {
+		log.Printf("decompress+write: %v", err)
+		return
 	}
 	dw.Flush()
 
@@ -157,9 +121,8 @@ func handleOneUpload(br *bufio.Reader, bw *bufio.Writer) error {
 	speed := float64(written) / elapsed.Seconds() / (1024 * 1024)
 	log.Printf("saved %s: %d bytes in %s (%.1f MB/s)", filename, written, elapsed, speed)
 
-	// Send ACK back: "OK" + written bytes.
-	binary.Write(bw, binary.BigEndian, uint8(1)) // status OK
+	// Send ACK.
+	binary.Write(bw, binary.BigEndian, uint8(1))
 	binary.Write(bw, binary.BigEndian, uint64(written))
 	bw.Flush()
-	return nil
 }
