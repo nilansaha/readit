@@ -2,216 +2,170 @@ package main
 
 import (
 	"bufio"
-	"compress/gzip"
-	"encoding/json"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"log"
-	"net/http"
+	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
-	"sync/atomic"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 const (
-	chunkSize  = 8 * 1024 * 1024 // 8 MB per chunk
-	bufSize    = 256 * 1024      // 256 KB I/O buffer
-	maxWorkers = 4               // concurrent upload workers
+	chunkSize = 4 << 20 // 4 MB chunks — sweet spot for zstd parallel compression
+	bufSize   = 1 << 20 // 1 MB I/O buffer
 )
 
-type chunkResult struct {
+type compressedChunk struct {
 	Index int
-	Size  int64
-	Err   error
+	Data  []byte
 }
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintf(os.Stderr, "usage: %s <file> [server-url]\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "usage: %s <file> [host:port]\n", os.Args[0])
 		os.Exit(1)
 	}
 
 	filePath := os.Args[1]
-	serverURL := "http://localhost:8080"
+	addr := "localhost:9000"
 	if len(os.Args) >= 3 {
-		serverURL = os.Args[2]
+		addr = os.Args[2]
 	}
 
 	f, err := os.Open(filePath)
 	if err != nil {
-		log.Fatalf("open file: %v", err)
+		log.Fatalf("open: %v", err)
 	}
 	defer f.Close()
 
-	info, err := f.Stat()
-	if err != nil {
-		log.Fatalf("stat file: %v", err)
-	}
-	originalSize := info.Size()
+	info, _ := f.Stat()
+	totalSize := info.Size()
 	filename := filepath.Base(filePath)
 
-	// For small files, do a single streaming upload (simpler & fast enough).
-	if originalSize <= int64(chunkSize) {
-		start := time.Now()
-		uploadSingle(f, serverURL+"/upload", filename)
-		elapsed := time.Since(start)
-		speed := float64(originalSize) / elapsed.Seconds() / (1024 * 1024)
-		fmt.Printf("uploaded %s (%d bytes) in %s (%.1f MB/s)\n", filename, originalSize, elapsed, speed)
-		return
+	numChunks := int((totalSize + int64(chunkSize) - 1) / int64(chunkSize))
+	if numChunks == 0 {
+		numChunks = 1
+	}
+	workers := runtime.NumCPU()
+	if workers > numChunks {
+		workers = numChunks
 	}
 
-	// Large file: parallel chunked upload.
-	numChunks := int((originalSize + int64(chunkSize) - 1) / int64(chunkSize))
-	fmt.Printf("uploading %s (%d bytes) in %d chunks with %d workers...\n",
-		filename, originalSize, numChunks, maxWorkers)
+	fmt.Printf("uploading %s (%d bytes) → %s | %d chunks, %d compression workers\n",
+		filename, totalSize, addr, numChunks, workers)
 
 	start := time.Now()
 
-	// Initiate chunked upload session.
-	initResp, err := http.Post(serverURL+"/upload/init?filename="+filename+"&chunks="+fmt.Sprint(numChunks), "", nil)
+	// --- Phase 1: Parallel zstd compression ---
+	enc, err := zstd.NewWriter(nil,
+		zstd.WithEncoderLevel(zstd.SpeedFastest),
+		zstd.WithEncoderConcurrency(1), // we parallelize at chunk level
+	)
 	if err != nil {
-		log.Fatalf("init upload: %v", err)
+		log.Fatalf("zstd encoder: %v", err)
 	}
-	defer initResp.Body.Close()
-	if initResp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(initResp.Body)
-		log.Fatalf("init failed %d: %s", initResp.StatusCode, body)
-	}
-	var initData struct {
-		UploadID string `json:"upload_id"`
-	}
-	json.NewDecoder(initResp.Body).Decode(&initData)
+	defer enc.Close()
 
-	// Upload chunks in parallel using a worker pool.
-	var compressedTotal atomic.Int64
-	jobs := make(chan int, numChunks)
-	results := make(chan chunkResult, numChunks)
-
-	var wg sync.WaitGroup
-	for w := 0; w < maxWorkers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for idx := range jobs {
-				// Open a separate file handle per worker to allow concurrent reads.
-				cf, err := os.Open(filePath)
-				if err != nil {
-					results <- chunkResult{Index: idx, Err: err}
-					continue
-				}
-				offset := int64(idx) * int64(chunkSize)
-				remaining := originalSize - offset
-				size := int64(chunkSize)
-				if remaining < size {
-					size = remaining
-				}
-				section := io.NewSectionReader(cf, offset, size)
-				compressedBytes := uploadChunk(section, serverURL, initData.UploadID, idx)
-				compressedTotal.Add(compressedBytes)
-				cf.Close()
-				results <- chunkResult{Index: idx, Size: size}
-			}
-		}()
+	// Read all chunks and compress in parallel.
+	type rawChunk struct {
+		Index int
+		Data  []byte
 	}
-
+	rawChunks := make([]rawChunk, numChunks)
+	br := bufio.NewReaderSize(f, bufSize)
 	for i := 0; i < numChunks; i++ {
-		jobs <- i
-	}
-	close(jobs)
-
-	go func() {
-		wg.Wait()
-		close(results)
-	}()
-
-	for r := range results {
-		if r.Err != nil {
-			log.Fatalf("chunk %d failed: %v", r.Index, r.Err)
+		size := chunkSize
+		if remaining := totalSize - int64(i)*int64(chunkSize); remaining < int64(size) {
+			size = int(remaining)
 		}
+		buf := make([]byte, size)
+		if _, err := io.ReadFull(br, buf); err != nil {
+			log.Fatalf("read chunk %d: %v", i, err)
+		}
+		rawChunks[i] = rawChunk{Index: i, Data: buf}
 	}
 
-	// Finalize.
-	finalResp, err := http.Post(serverURL+"/upload/complete?upload_id="+initData.UploadID, "", nil)
+	compressed := make([]compressedChunk, numChunks)
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, workers)
+
+	var compressedTotal int64
+	var mu sync.Mutex
+
+	for _, rc := range rawChunks {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(rc rawChunk) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			dst := enc.EncodeAll(rc.Data, make([]byte, 0, len(rc.Data)/2))
+			mu.Lock()
+			compressedTotal += int64(len(dst))
+			mu.Unlock()
+			compressed[rc.Index] = compressedChunk{Index: rc.Index, Data: dst}
+		}(rc)
+	}
+	wg.Wait()
+	rawChunks = nil // free memory
+
+	compressTime := time.Since(start)
+	ratio := float64(totalSize) / float64(compressedTotal)
+	fmt.Printf("compressed in %s (%.1fx ratio, %d → %d bytes)\n",
+		compressTime, ratio, totalSize, compressedTotal)
+
+	// --- Phase 2: Send over raw TCP ---
+	sendStart := time.Now()
+	conn, err := net.Dial("tcp", addr)
 	if err != nil {
-		log.Fatalf("finalize: %v", err)
+		log.Fatalf("connect: %v", err)
 	}
-	defer finalResp.Body.Close()
-	body, _ := io.ReadAll(finalResp.Body)
+	defer conn.Close()
 
-	elapsed := time.Since(start)
-	speed := float64(originalSize) / elapsed.Seconds() / (1024 * 1024)
-	compressed := compressedTotal.Load()
-	ratio := float64(originalSize) / float64(compressed)
-	fmt.Printf("uploaded %s (%d bytes, compressed to %d, %.1fx ratio) in %s (%.1f MB/s effective)\n",
-		filename, originalSize, compressed, ratio, elapsed, speed)
-	fmt.Printf("server: %s", body)
-}
-
-func uploadSingle(r io.Reader, url, filename string) {
-	pr, pw := io.Pipe()
-	go func() {
-		bw := bufio.NewWriterSize(pw, bufSize)
-		gz, _ := gzip.NewWriterLevel(bw, gzip.BestSpeed)
-		io.Copy(gz, bufio.NewReaderSize(r, bufSize))
-		gz.Close()
-		bw.Flush()
-		pw.Close()
-	}()
-
-	req, _ := http.NewRequest(http.MethodPost, url, pr)
-	req.Header.Set("Content-Encoding", "gzip")
-	req.Header.Set("X-Filename", filename)
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		log.Fatalf("upload failed: %v", err)
+	if tc, ok := conn.(*net.TCPConn); ok {
+		tc.SetNoDelay(false)
+		tc.SetWriteBuffer(4 << 20)
+		tc.SetReadBuffer(4 << 20)
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		log.Fatalf("server error %d: %s", resp.StatusCode, body)
+
+	bw := bufio.NewWriterSize(conn, bufSize)
+
+	// Write header.
+	bw.Write([]byte("RDLN"))
+	binary.Write(bw, binary.BigEndian, uint16(len(filename)))
+	bw.WriteString(filename)
+	binary.Write(bw, binary.BigEndian, uint64(totalSize))
+	binary.Write(bw, binary.BigEndian, uint32(numChunks))
+
+	// Write chunks sequentially (already compressed).
+	for _, c := range compressed {
+		binary.Write(bw, binary.BigEndian, uint32(c.Index))
+		binary.Write(bw, binary.BigEndian, uint32(len(c.Data)))
+		bw.Write(c.Data)
 	}
-	fmt.Printf("server: %s", body)
-}
 
-func uploadChunk(r io.Reader, serverURL, uploadID string, index int) int64 {
-	pr, pw := io.Pipe()
-	var compressed atomic.Int64
+	// Sentinel.
+	binary.Write(bw, binary.BigEndian, uint32(0xFFFFFFFF))
+	bw.Flush()
 
-	go func() {
-		cw := &countWriter{w: pw, n: &compressed}
-		bw := bufio.NewWriterSize(cw, bufSize)
-		gz, _ := gzip.NewWriterLevel(bw, gzip.BestSpeed)
-		io.Copy(gz, bufio.NewReaderSize(r, bufSize))
-		gz.Close()
-		bw.Flush()
-		pw.Close()
-	}()
+	// Read ACK.
+	rbr := bufio.NewReaderSize(conn, 64)
+	var status uint8
+	var serverBytes uint64
+	binary.Read(rbr, binary.BigEndian, &status)
+	binary.Read(rbr, binary.BigEndian, &serverBytes)
 
-	url := fmt.Sprintf("%s/upload/chunk?upload_id=%s&index=%d", serverURL, uploadID, index)
-	req, _ := http.NewRequest(http.MethodPost, url, pr)
-	req.Header.Set("Content-Encoding", "gzip")
+	sendTime := time.Since(sendStart)
+	totalTime := time.Since(start)
+	netSpeed := float64(compressedTotal) / sendTime.Seconds() / (1024 * 1024)
+	effSpeed := float64(totalSize) / totalTime.Seconds() / (1024 * 1024)
 
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		log.Fatalf("chunk %d upload failed: %v", index, err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		log.Fatalf("chunk %d: server returned %d", index, resp.StatusCode)
-	}
-	return compressed.Load()
-}
-
-type countWriter struct {
-	w io.Writer
-	n *atomic.Int64
-}
-
-func (c *countWriter) Write(p []byte) (int, error) {
-	n, err := c.w.Write(p)
-	c.n.Add(int64(n))
-	return n, err
+	fmt.Printf("sent in %s (%.1f MB/s wire speed)\n", sendTime, netSpeed)
+	fmt.Printf("total: %s (%.1f MB/s effective) | server confirmed %d bytes\n",
+		totalTime, effSpeed, serverBytes)
 }

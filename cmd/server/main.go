@@ -2,230 +2,164 @@ package main
 
 import (
 	"bufio"
-	"compress/gzip"
-	"encoding/json"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"log"
-	"net/http"
+	"net"
 	"os"
 	"path/filepath"
-	"strconv"
-	"sync"
 	"time"
 
-	"crypto/rand"
-	"encoding/hex"
+	"github.com/klauspost/compress/zstd"
 )
 
 const (
 	uploadDir = "./uploads"
-	bufSize   = 256 * 1024 // 256 KB I/O buffer
+	bufSize   = 1 << 20 // 1 MB I/O buffer
 )
 
-// In-memory tracker for chunked uploads.
-type uploadSession struct {
-	Filename  string
-	NumChunks int
-	TempDir   string
-	CreatedAt time.Time
-}
-
-var (
-	sessions   = make(map[string]*uploadSession)
-	sessionsMu sync.Mutex
-)
+// Wire protocol:
+//   HEADER:  "RDLN" (4) | filename_len (2) | filename (N) | total_size (8) | num_chunks (4)
+//   CHUNK:   chunk_index (4) | compressed_len (4) | compressed_data (N)
+//   DONE:    sentinel 0xFFFFFFFF (4)
 
 func main() {
 	if err := os.MkdirAll(uploadDir, 0o755); err != nil {
 		log.Fatal(err)
 	}
 
-	http.HandleFunc("/upload", handleUpload)
-	http.HandleFunc("/upload/init", handleInit)
-	http.HandleFunc("/upload/chunk", handleChunk)
-	http.HandleFunc("/upload/complete", handleComplete)
-	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintln(w, "redline server running")
-	})
+	addr := ":9000"
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("redline server listening on %s (raw TCP, zstd)", addr)
 
-	addr := ":8080"
-	log.Printf("redline server listening on %s", addr)
-	log.Fatal(http.ListenAndServe(addr, nil))
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			log.Printf("accept: %v", err)
+			continue
+		}
+		go handleConn(conn)
+	}
 }
 
-// handleUpload handles single-file (non-chunked) uploads.
-func handleUpload(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "POST only", http.StatusMethodNotAllowed)
-		return
+func handleConn(conn net.Conn) {
+	defer conn.Close()
+
+	// Tune TCP for throughput.
+	if tc, ok := conn.(*net.TCPConn); ok {
+		tc.SetNoDelay(false) // enable Nagle (batch small writes)
+		tc.SetReadBuffer(4 << 20)
+		tc.SetWriteBuffer(4 << 20)
 	}
 
-	filename := filepath.Base(r.Header.Get("X-Filename"))
-	if filename == "" || filename == "." {
-		filename = fmt.Sprintf("upload_%d", time.Now().UnixNano())
+	br := bufio.NewReaderSize(conn, bufSize)
+	bw := bufio.NewWriterSize(conn, bufSize)
+
+	for {
+		if err := handleOneUpload(br, bw); err != nil {
+			if err != io.EOF {
+				log.Printf("conn error: %v", err)
+			}
+			return
+		}
+	}
+}
+
+func handleOneUpload(br *bufio.Reader, bw *bufio.Writer) error {
+	// Read magic.
+	var magic [4]byte
+	if _, err := io.ReadFull(br, magic[:]); err != nil {
+		return err
+	}
+	if string(magic[:]) != "RDLN" {
+		return fmt.Errorf("bad magic: %q", magic)
 	}
 
+	// Filename.
+	var fnLen uint16
+	if err := binary.Read(br, binary.BigEndian, &fnLen); err != nil {
+		return err
+	}
+	fnBuf := make([]byte, fnLen)
+	if _, err := io.ReadFull(br, fnBuf); err != nil {
+		return err
+	}
+	filename := filepath.Base(string(fnBuf))
+
+	// Total size + num chunks.
+	var totalSize uint64
+	var numChunks uint32
+	binary.Read(br, binary.BigEndian, &totalSize)
+	binary.Read(br, binary.BigEndian, &numChunks)
+
+	log.Printf("receiving %s (%d bytes, %d chunks)", filename, totalSize, numChunks)
 	start := time.Now()
 
-	gz, err := gzip.NewReader(r.Body)
+	// Create a shared zstd decoder (reusable, goroutine-safe).
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(0))
 	if err != nil {
-		http.Error(w, "bad gzip: "+err.Error(), http.StatusBadRequest)
-		return
+		return fmt.Errorf("zstd decoder: %w", err)
 	}
-	defer gz.Close()
+	defer dec.Close()
 
+	// Preallocate chunk storage for reassembly.
+	chunks := make([][]byte, numChunks)
+
+	for {
+		var chunkIdx uint32
+		if err := binary.Read(br, binary.BigEndian, &chunkIdx); err != nil {
+			return err
+		}
+		if chunkIdx == 0xFFFFFFFF {
+			break // sentinel
+		}
+
+		var compLen uint32
+		if err := binary.Read(br, binary.BigEndian, &compLen); err != nil {
+			return err
+		}
+
+		compressed := make([]byte, compLen)
+		if _, err := io.ReadFull(br, compressed); err != nil {
+			return fmt.Errorf("read chunk %d: %w", chunkIdx, err)
+		}
+
+		decompressed, err := dec.DecodeAll(compressed, nil)
+		if err != nil {
+			return fmt.Errorf("decompress chunk %d: %w", chunkIdx, err)
+		}
+
+		if int(chunkIdx) < len(chunks) {
+			chunks[chunkIdx] = decompressed
+		}
+	}
+
+	// Write reassembled file.
 	dst, err := os.Create(filepath.Join(uploadDir, filename))
 	if err != nil {
-		http.Error(w, "create file: "+err.Error(), http.StatusInternalServerError)
-		return
+		return err
 	}
 	defer dst.Close()
 
-	bw := bufio.NewWriterSize(dst, bufSize)
-	written, err := io.Copy(bw, bufio.NewReaderSize(gz, bufSize))
-	if err != nil {
-		http.Error(w, "write: "+err.Error(), http.StatusInternalServerError)
-		return
+	dw := bufio.NewWriterSize(dst, bufSize)
+	var written int64
+	for _, chunk := range chunks {
+		n, _ := dw.Write(chunk)
+		written += int64(n)
 	}
-	bw.Flush()
+	dw.Flush()
 
 	elapsed := time.Since(start)
-	log.Printf("received %s: %d bytes in %s", filename, written, elapsed)
-	fmt.Fprintf(w, "OK: %s (%d bytes, %s)\n", filename, written, elapsed)
-}
+	speed := float64(written) / elapsed.Seconds() / (1024 * 1024)
+	log.Printf("saved %s: %d bytes in %s (%.1f MB/s)", filename, written, elapsed, speed)
 
-// handleInit starts a new chunked upload session.
-func handleInit(w http.ResponseWriter, r *http.Request) {
-	filename := filepath.Base(r.URL.Query().Get("filename"))
-	if filename == "" || filename == "." {
-		filename = fmt.Sprintf("upload_%d", time.Now().UnixNano())
-	}
-	numChunks, _ := strconv.Atoi(r.URL.Query().Get("chunks"))
-	if numChunks <= 0 {
-		http.Error(w, "invalid chunks param", http.StatusBadRequest)
-		return
-	}
-
-	id := genID()
-	tempDir, err := os.MkdirTemp("", "redline-"+id+"-")
-	if err != nil {
-		http.Error(w, "tmpdir: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	sessionsMu.Lock()
-	sessions[id] = &uploadSession{
-		Filename:  filename,
-		NumChunks: numChunks,
-		TempDir:   tempDir,
-		CreatedAt: time.Now(),
-	}
-	sessionsMu.Unlock()
-
-	log.Printf("init upload %s: %s (%d chunks)", id, filename, numChunks)
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"upload_id": id})
-}
-
-// handleChunk receives a single compressed chunk.
-func handleChunk(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "POST only", http.StatusMethodNotAllowed)
-		return
-	}
-
-	uploadID := r.URL.Query().Get("upload_id")
-	index, _ := strconv.Atoi(r.URL.Query().Get("index"))
-
-	sessionsMu.Lock()
-	sess, ok := sessions[uploadID]
-	sessionsMu.Unlock()
-	if !ok {
-		http.Error(w, "unknown upload_id", http.StatusBadRequest)
-		return
-	}
-
-	gz, err := gzip.NewReader(r.Body)
-	if err != nil {
-		http.Error(w, "bad gzip: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-	defer gz.Close()
-
-	chunkPath := filepath.Join(sess.TempDir, fmt.Sprintf("chunk_%06d", index))
-	f, err := os.Create(chunkPath)
-	if err != nil {
-		http.Error(w, "create chunk: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	defer f.Close()
-
-	bw := bufio.NewWriterSize(f, bufSize)
-	written, err := io.Copy(bw, bufio.NewReaderSize(gz, bufSize))
-	if err != nil {
-		http.Error(w, "write chunk: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
+	// Send ACK back: "OK" + written bytes.
+	binary.Write(bw, binary.BigEndian, uint8(1)) // status OK
+	binary.Write(bw, binary.BigEndian, uint64(written))
 	bw.Flush()
-
-	log.Printf("chunk %d for %s: %d bytes", index, uploadID, written)
-	fmt.Fprintf(w, "OK: chunk %d (%d bytes)\n", index, written)
-}
-
-// handleComplete reassembles chunks into the final file.
-func handleComplete(w http.ResponseWriter, r *http.Request) {
-	uploadID := r.URL.Query().Get("upload_id")
-
-	sessionsMu.Lock()
-	sess, ok := sessions[uploadID]
-	sessionsMu.Unlock()
-	if !ok {
-		http.Error(w, "unknown upload_id", http.StatusBadRequest)
-		return
-	}
-
-	start := time.Now()
-	dstPath := filepath.Join(uploadDir, sess.Filename)
-	dst, err := os.Create(dstPath)
-	if err != nil {
-		http.Error(w, "create file: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	defer dst.Close()
-
-	bw := bufio.NewWriterSize(dst, bufSize)
-	var totalWritten int64
-	for i := 0; i < sess.NumChunks; i++ {
-		chunkPath := filepath.Join(sess.TempDir, fmt.Sprintf("chunk_%06d", i))
-		cf, err := os.Open(chunkPath)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("missing chunk %d: %v", i, err), http.StatusInternalServerError)
-			return
-		}
-		n, err := io.Copy(bw, bufio.NewReaderSize(cf, bufSize))
-		cf.Close()
-		if err != nil {
-			http.Error(w, fmt.Sprintf("reassemble chunk %d: %v", i, err), http.StatusInternalServerError)
-			return
-		}
-		totalWritten += n
-	}
-	bw.Flush()
-
-	// Clean up temp files.
-	os.RemoveAll(sess.TempDir)
-	sessionsMu.Lock()
-	delete(sessions, uploadID)
-	sessionsMu.Unlock()
-
-	elapsed := time.Since(start)
-	log.Printf("completed %s: %d bytes reassembled in %s", sess.Filename, totalWritten, elapsed)
-	fmt.Fprintf(w, "OK: %s (%d bytes, reassembled in %s)\n", sess.Filename, totalWritten, elapsed)
-}
-
-func genID() string {
-	b := make([]byte, 8)
-	rand.Read(b)
-	return hex.EncodeToString(b)
+	return nil
 }
